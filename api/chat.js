@@ -1,53 +1,20 @@
-const ipRequests = new Map();
 
-function getIp(req) {const forwarded = req.headers["x-forwarded-for"];if (forwarded) return forwarded.split(",")[0].trim();return req.socket?.remoteAddress || "unknown";}
+import { createHmac } from "node:crypto";
 
-function isRateLimited(ip) {const now = Date.now();const windowMs = 60 * 1000;const maxRequests = 10;
+const MODEL = "gpt-4.1-mini";
+const MAX_INPUT = 700;
+const MAX_OUTPUT = 650;
 
-const current = ipRequests.get(ip) || [];const recent = current.filter((time) => now - time < windowMs);
+const INPUT_RATE = 0.8;
+const OUTPUT_RATE = 3.2;
+const DAY_BUDGET = 500000;
+const MONTH_BUDGET = 5000000;
 
-if (recent.length >= maxRequests) {ipRequests.set(ip, recent);return true;}
+const PREFIX = "{addico-chat}:v1:";
 
-recent.push(now);ipRequests.set(ip, recent);return false;}
+const FALLBACK = "De AI-chat is momenteel beperkt beschikbaar. Wij helpen u graag verder via [WhatsApp](https://wa.me/31686373818) of telefonisch via 085 303 7186.";
 
-export default async function handler(req, res) {res.setHeader("Access-Control-Allow-Origin", "*");res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
-
-if (req.method === "OPTIONS") {return res.status(200).end();}
-
-if (req.method !== "POST") {return res.status(405).json({ reply: "Method not allowed" });}
-
-const ip = getIp(req);
-
-if (isRateLimited(ip)) {return res.status(429).json({reply: "Er worden tijdelijk te veel berichten verzonden. Probeer het over een minuut opnieuw of neem contact op via WhatsApp: https://wa.me/31686373818"});}
-
-try {const { message } = req.body;
-
-if (!message || message.trim().length < 2) {
-  return res.status(200).json({
-    reply: "Stel gerust uw vraag over Addico, BKR-coderingen, EVR, IVR, verjaring of onze werkwijze."
-  });
-}
-
-if (message.length > 700) {
-  return res.status(200).json({
-    reply: "Uw bericht is vrij lang. Kunt u uw vraag korter stellen? Voor een volledige beoordeling kunt u ook een vrijblijvende aanvraag indienen: https://addico.nl/vrijblijvende-aanvraag/"
-  });
-}
-
-const response = await fetch("https://api.openai.com/v1/chat/completions", {
-  method: "POST",
-  headers: {
-    "Content-Type": "application/json",
-    "Authorization": `Bearer ${process.env.OPENAI_API_KEY}`
-  },
-  body: JSON.stringify({
-    model: "gpt-4.1-mini",
-    temperature: 0.2,
-    max_tokens: 650,
-    messages: [
-      {
-        role: "system",
-        content: `
+const SYSTEM_PROMPT = `
 
 Je bent de AI-assistent van Addico.
 
@@ -517,12 +484,331 @@ Antwoord:
 
 “Ik kan alleen helpen met vragen over Addico, BKR-coderingen, EVR, IVR, verjaring en onze dienstverlening.”
 
-Sluit niet iedere reactie af met exact dezelfde zin.Varieer natuurlijk in formulering.`},{role: "user",content: message}]})});
+Sluit niet iedere reactie af met exact dezelfde zin.Varieer natuurlijk in formulering.`;
 
-const data = await response.json();
+// Atomaire reservering van budget en verzoeken in Redis.
 
-return res.status(200).json({
-  reply: data.choices?.[0]?.message?.content || "Ik kan hier momenteel geen betrouwbaar antwoord op geven."
-});
+const RESERVE = `
+local cost = tonumber(ARGV[1])
+for i=1,5 do
+  local current = tonumber(redis.call('GET', KEYS[i]) or '0')
+  local increment = 1
+  if i >= 4 then increment = cost end
+  if current + increment > tonumber(ARGV[i+1]) then return i end
+end
+for i=1,5 do
+  local increment = 1
+  if i >= 4 then increment = cost end
+  redis.call('INCRBY', KEYS[i], increment)
+  if redis.call('TTL', KEYS[i]) < 0 then redis.call('EXPIRE', KEYS[i], tonumber(ARGV[i+6])) end
+end
+return 0
+`;
 
-} catch (error) {return res.status(500).json({reply: "Er ging iets mis. Neem gerust rechtstreeks contact op met Addico via info@addico.nl of 085 303 7186."});}}
+// Ongebruikt gereserveerd budget teruggeven.
+
+const RELEASE = `
+local amount = tonumber(ARGV[1])
+for i=1,2 do
+  local current = redis.call('GET', KEYS[i])
+  if current and tonumber(current) >= amount then redis.call('DECRBY', KEYS[i], amount) end
+end
+return 1
+`;
+
+async function redis(command) {
+  const url = process.env.UPSTASH_REDIS_KV_REST_API_URL;
+  const token = process.env.UPSTASH_REDIS_KV_REST_API_TOKEN;
+
+  if (!url || !token) {
+    throw new Error('redis_not_configured');
+  }
+
+  const response = await fetch(url.replace(/\/+$/, ''), {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify(command),
+    signal: AbortSignal.timeout(3500)
+  });
+
+  if (!response.ok) {
+    throw new Error('redis_http_error');
+  }
+
+  const data = await response.json();
+
+  if (data.error || typeof data.result !== 'number') {
+    throw new Error('redis_invalid_response');
+  }
+
+  return data.result;
+}
+
+function keysFor(req) {
+  const raw = req.headers['x-forwarded-for'];
+
+  const ip =
+    (typeof raw === 'string'
+      ? raw.split(',')[0].trim()
+      : '') ||
+    req.socket?.remoteAddress ||
+    'unknown';
+
+  const digest = createHmac(
+    'sha256',
+    process.env.UPSTASH_REDIS_KV_REST_API_TOKEN || ''
+  ).update(ip).digest('hex');
+
+  const now = new Date().toISOString();
+  const minute = now.slice(0, 16);
+  const day = now.slice(0, 10);
+  const month = now.slice(0, 7);
+
+  return [
+    `${PREFIX}ip-minute:${digest}:${minute}`,
+    `${PREFIX}ip-day:${digest}:${day}`,
+    `${PREFIX}global-minute:${minute}`,
+    `${PREFIX}budget-day:${day}`,
+    `${PREFIX}budget-month:${month}`
+  ];
+}
+
+// Conservatieve kostenreservering voordat OpenAI wordt aangeroepen.
+
+function reserveAmount(message) {
+  const inputUpper =
+    Buffer.byteLength(SYSTEM_PROMPT, 'utf8') +
+    Buffer.byteLength(message, 'utf8') +
+    1024;
+
+  return Math.ceil(
+    inputUpper * INPUT_RATE +
+    MAX_OUTPUT * OUTPUT_RATE
+  );
+}
+
+function usageCharge(usage) {
+  const input = usage?.prompt_tokens;
+  const output = usage?.completion_tokens;
+
+  if (
+    !Number.isSafeInteger(input) ||
+    !Number.isSafeInteger(output) ||
+    input < 0 ||
+    output < 0
+  ) {
+    return null;
+  }
+
+  return Math.ceil(
+    input * INPUT_RATE +
+    output * OUTPUT_RATE
+  );
+}
+
+export default async function handler(req, res) {
+
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+  res.setHeader('Cache-Control', 'no-store');
+
+  if (req.method === 'OPTIONS') {
+    return res.status(200).end();
+  }
+
+  if (req.method !== 'POST') {
+    return res.status(405).json({
+      reply: 'Method not allowed'
+    });
+  }
+
+  const message = req.body?.message;
+
+  if (
+    typeof message !== 'string' ||
+    message.trim().length < 2
+  ) {
+    return res.status(200).json({
+      reply: 'Stel gerust uw vraag over Addico, BKR-coderingen, EVR, IVR, verjaring of onze werkwijze.'
+    });
+  }
+
+  if (message.length > MAX_INPUT) {
+    return res.status(200).json({
+      reply: 'Uw bericht is vrij lang. Kunt u uw vraag korter stellen? Voor een volledige beoordeling kunt u ook een [vrijblijvende aanvraag](https://addico.nl/vrijblijvende-aanvraag/) indienen.'
+    });
+  }
+
+  if (!process.env.OPENAI_API_KEY) {
+    return res.status(503).json({
+      reply: FALLBACK
+    });
+  }
+
+  let keys;
+  let reserved;
+
+  try {
+    keys = keysFor(req);
+    reserved = reserveAmount(message);
+
+    const decision = await redis([
+      'EVAL',
+      RESERVE,
+      5,
+      ...keys,
+      reserved,
+      5,
+      30,
+      20,
+      DAY_BUDGET,
+      MONTH_BUDGET,
+      120,
+      172800,
+      120,
+      172800,
+      3456000
+    ]);
+
+    if (decision !== 0) {
+      return res.status(429).json({
+        reply: FALLBACK
+      });
+    }
+
+  } catch (error) {
+
+    // Zonder werkende kostenbeveiliging geen betaalde API-aanroep.
+
+    console.warn('addico_chat_guard_unavailable');
+
+    return res.status(503).json({
+      reply: FALLBACK
+    });
+  }
+
+  try {
+
+    const response = await fetch(
+      'https://api.openai.com/v1/chat/completions',
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${process.env.OPENAI_API_KEY}`
+        },
+        body: JSON.stringify({
+          model: MODEL,
+          temperature: 0.2,
+          max_tokens: MAX_OUTPUT,
+          messages: [
+            {
+              role: 'system',
+              content: SYSTEM_PROMPT
+            },
+            {
+              role: 'user',
+              content: message
+            }
+          ]
+        }),
+        signal: AbortSignal.timeout(20000)
+      }
+    );
+
+    if (!response.ok) {
+
+      console.warn(
+        'addico_chat_openai_http',
+        response.status
+      );
+
+      return res.status(503).json({
+        reply: FALLBACK
+      });
+    }
+
+    const data = await response.json();
+    const charged = usageCharge(data.usage);
+
+    if (charged !== null && charged < reserved) {
+
+      try {
+
+        await redis([
+          'EVAL',
+          RELEASE,
+          2,
+          keys[3],
+          keys[4],
+          reserved - charged
+        ]);
+
+      } catch {
+        console.warn(
+          'addico_chat_reservation_retained'
+        );
+      }
+
+    } else if (
+      charged !== null &&
+      charged > reserved
+    ) {
+
+      try {
+
+        await redis([
+          'EVAL',
+          `for i=1,2 do
+            if redis.call('EXISTS',KEYS[i])==1 then
+              redis.call('INCRBY',KEYS[i],tonumber(ARGV[1]))
+            end
+          end
+          return 1`,
+          2,
+          keys[3],
+          keys[4],
+          charged - reserved
+        ]);
+
+      } catch {
+        console.warn(
+          'addico_chat_accounting_error'
+        );
+      }
+
+      console.warn(
+        'addico_chat_reservation_exceeded'
+      );
+    }
+
+    console.info('addico_chat_usage', {
+      model: MODEL,
+      reservedMicroUSD: reserved,
+      chargedMicroUSD: charged,
+      promptTokens: data.usage?.prompt_tokens,
+      completionTokens: data.usage?.completion_tokens
+    });
+
+    const reply = data.choices?.[0]?.message?.content;
+
+    return res.status(200).json({
+      reply:
+        typeof reply === 'string' && reply.trim()
+          ? reply.replace(/</g, '&lt;').replace(/>/g, '&gt;')
+          : FALLBACK
+    });
+
+  } catch {
+
+    console.warn('addico_chat_request_failed');
+
+    return res.status(503).json({
+      reply: FALLBACK
+    });
+  }
+}
